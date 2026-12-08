@@ -552,7 +552,7 @@ function AnnouncementEditorModal({
   }
 
   return (
-    <SettingsModal title={title} onClose={onClose} fit contentWidth={previewWidth}>
+    <SettingsModal title={title} onClose={onClose} fit overflowVisible contentWidth={previewWidth}>
       <div className="shrink-0 border-b border-line">
         <WidgetSettings widget={toolbarWidget} onChange={applyStyle} compact bare />
       </div>
@@ -587,8 +587,10 @@ function AnnouncementEditorModal({
         />
         </PreviewFrame>
         {hint && <p className="text-[12px] text-muted">{hint}</p>}
+        <div className="space-y-5">
+        <div className="grid grid-cols-1 items-stretch gap-3 overflow-visible min-[560px]:grid-cols-2">
         {showSchedule && (
-            <div className="min-w-0 space-y-2 rounded-md border border-line bg-sunken px-3 py-2.5">
+            <div className={settingCard}>
               <p className="text-[12px] tracking-wide text-muted uppercase">표시 시점</p>
               <div className="flex flex-wrap gap-1.5">
                 {[
@@ -645,7 +647,6 @@ function AnnouncementEditorModal({
               )}
             </div>
         )}
-        <div className="grid grid-cols-1 items-stretch gap-3 min-[560px]:grid-cols-2 min-[800px]:grid-cols-3">
           <div className={settingCard}>
             <p className="text-[12px] tracking-wide text-muted uppercase">종료 시점</p>
             <div className="flex flex-wrap gap-1.5">
@@ -718,6 +719,8 @@ function AnnouncementEditorModal({
               </p>
             )}
           </div>
+        </div>
+        <div className="grid grid-cols-1 items-stretch gap-3 overflow-visible min-[560px]:grid-cols-2">
         <div className={settingCard}>
           <p className="text-[12px] tracking-wide text-muted uppercase">음성 자동 읽기</p>
           <div className="flex flex-wrap gap-1.5">
@@ -754,6 +757,7 @@ function AnnouncementEditorModal({
             return runsToPlain(runs)
           }}
         />
+        </div>
         </div>
         <div className="flex items-center justify-between gap-2">
           <button

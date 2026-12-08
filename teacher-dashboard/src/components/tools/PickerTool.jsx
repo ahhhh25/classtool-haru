@@ -13,7 +13,26 @@ import {
 } from "../../utils/pickerUtils"
 import ConfettiBurst from "./ConfettiBurst"
 import { createPickerAudio } from "../../utils/pickerAudio"
-import { subscribeSync, SYNC, syncSend } from "../../utils/syncChannel"
+import { isHaruReceiver, subscribeSync, SYNC, syncSend } from "../../utils/syncChannel"
+
+const EXCLUDE_INDIVIDUAL_KEY = "excludedIndividual"
+const EXCLUDE_CREATE_KEY = "excludedCreate"
+
+function loadExcludedIds(prefKey) {
+  const stored = loadJson(PICKER_PREFS_KEY, {}) || {}
+  const raw = stored[prefKey]
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.map((id) => String(id || "")).filter(Boolean))]
+}
+
+function saveExcludedIds(prefKey, ids) {
+  saveGroupPrefs({ [prefKey]: [...ids] })
+}
+
+function pruneExcluded(ids, students) {
+  const live = new Set((students || []).map((student) => String(student.id)))
+  return ids.filter((id) => live.has(String(id)))
+}
 
 function loadGroupPrefs() {
   const stored = loadJson(PICKER_PREFS_KEY, {}) || {}
@@ -169,17 +188,22 @@ function FitAnnounceText({ text, subText }) {
 }
 
 function IndividualPick({ students }) {
+  const receiver = isHaruReceiver()
   const [count, setCount] = useState(1)
   const [pickedIds, setPickedIds] = useState(() => new Set())
+  const [excludedIds, setExcludedIds] = useState(() => new Set(loadExcludedIds(EXCLUDE_INDIVIDUAL_KEY)))
   const [display, setDisplay] = useState("준비 완료!")
   const [subText, setSubText] = useState("")
+  const [notice, setNotice] = useState("")
   const [busy, setBusy] = useState(false)
   const [burstId, setBurstId] = useState(0)
   const timerRef = useRef(null)
   const audioRef = useRef(null)
   const studentsRef = useRef(students)
+  const excludedRef = useRef(excludedIds)
   const busyRef = useRef(false)
   studentsRef.current = students
+  excludedRef.current = excludedIds
   busyRef.current = busy
 
   useEffect(() => {
@@ -190,8 +214,18 @@ function IndividualPick({ students }) {
     }
   }, [])
 
+  useEffect(() => {
+    setExcludedIds((current) => {
+      const nextList = pruneExcluded([...current], students)
+      if (nextList.length === current.size && nextList.every((id) => current.has(id))) return current
+      const next = new Set(nextList)
+      saveExcludedIds(EXCLUDE_INDIVIDUAL_KEY, next)
+      return next
+    })
+  }, [students])
+
   const playWinners = (winners, fromRemote = false) => {
-    const list = studentsRef.current
+    const list = studentsRef.current.filter((st) => !excludedRef.current.has(st.id))
     if (busyRef.current || !winners?.length || list.length === 0) return
     busyRef.current = true
     setBusy(true)
@@ -262,11 +296,38 @@ function IndividualPick({ students }) {
   const run = () => {
     if (busy || students.length === 0) return
     const requested = Math.max(1, Number(count) || 1)
-    const available = students.filter((st) => !pickedIds.has(st.id))
-    if (available.length === 0) return
-    const winners = shuffleArray(available).slice(0, Math.min(requested, available.length))
+    const available = students.filter((st) => !pickedIds.has(st.id) && !excludedIds.has(st.id))
+    if (available.length === 0) {
+      setNotice("뽑을 수 있는 학생이 없습니다. 제외된 학생을 다시 포함해 주세요.")
+      return
+    }
+    if (requested > available.length) {
+      setNotice(`뽑을 인원(${requested}명)이 남은 학생 수(${available.length}명)보다 많습니다.`)
+      return
+    }
+    setNotice("")
+    const winners = shuffleArray(available).slice(0, requested)
     syncSend(SYNC.PICKER_DRAW_START, { kind: "individual", winners, count: requested })
     playWinners(winners)
+  }
+
+  const toggleExcluded = (id) => {
+    if (receiver || busy) return
+    setExcludedIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      saveExcludedIds(EXCLUDE_INDIVIDUAL_KEY, next)
+      return next
+    })
+    setNotice("")
+  }
+
+  const includeAll = () => {
+    if (receiver) return
+    setExcludedIds(new Set())
+    saveExcludedIds(EXCLUDE_INDIVIDUAL_KEY, [])
+    setNotice("")
   }
 
   return (
@@ -309,6 +370,7 @@ function IndividualPick({ students }) {
             setPickedIds(new Set())
             setDisplay("준비 완료!")
             setSubText("")
+            setNotice("")
             syncSend(SYNC.PICKER_RESET, { kind: "individual" })
           }}
           className="accent-hover h-11 min-w-[8.5rem] rounded-xl border border-line px-8 text-[14px] text-icon hover:bg-hover"
@@ -317,12 +379,29 @@ function IndividualPick({ students }) {
         </button>
       </div>
 
-      <IndividualRoster students={students} pickedIds={pickedIds} />
+      {notice ? <p className="shrink-0 text-center text-[12px] text-muted">{notice}</p> : null}
+
+      <PickerStudentRoster
+        students={students}
+        pickedIds={pickedIds}
+        excludedIds={excludedIds}
+        interactive={!receiver}
+        onToggle={toggleExcluded}
+        onIncludeAll={includeAll}
+      />
     </div>
   )
 }
 
-function IndividualRoster({ students, pickedIds }) {
+function PickerStudentRoster({
+  students,
+  pickedIds = new Set(),
+  excludedIds = new Set(),
+  interactive = false,
+  compact = false,
+  onToggle,
+  onIncludeAll,
+}) {
   const wrapRef = useRef(null)
   const [metrics, setMetrics] = useState({ cols: 8, rows: 4, fontPx: 18, gap: 8, pad: 12 })
 
@@ -354,15 +433,18 @@ function IndividualRoster({ students, pickedIds }) {
   return (
     <div
       ref={wrapRef}
-      className="min-h-0 flex-1 overflow-hidden rounded-xl border border-line bg-sunken"
+      className={`relative min-h-0 overflow-hidden rounded-xl border border-line bg-sunken ${
+        compact ? "h-[11rem] shrink-0" : "flex-1"
+      }`}
     >
       {students.length === 0 ? (
         <p className="flex h-full items-center justify-center text-[12px] text-faint">
           학생 명단을 추가하면 여기에 표시됩니다.
         </p>
       ) : (
+        <>
         <div
-          className="grid h-full min-h-0"
+          className="grid h-full min-h-0 pb-9"
           style={{
             gridTemplateColumns: `repeat(${metrics.cols}, minmax(0, 1fr))`,
             gridTemplateRows: `repeat(${metrics.rows}, minmax(0, 1fr))`,
@@ -371,26 +453,64 @@ function IndividualRoster({ students, pickedIds }) {
           }}
         >
           {students.map((st) => {
+            const excluded = excludedIds.has(st.id)
             const picked = pickedIds.has(st.id)
+            const className = `flex min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-md border px-1.5 text-center font-semibold leading-tight ${
+              excluded
+                ? "border-line text-faint line-through opacity-40"
+                : picked
+                  ? "border-line text-faint line-through opacity-70"
+                  : "border-line bg-widget text-ink"
+            }`
+            const inner = (
+              <>
+                <span className="min-w-0 truncate">{st.name}</span>
+                {excluded ? <span className="sr-only">제외됨</span> : null}
+              </>
+            )
+            if (!interactive) {
+              return (
+                <div key={st.id} className={className} style={{ fontSize: `${metrics.fontPx}px` }}>
+                  {inner}
+                </div>
+              )
+            }
             return (
-              <div
+              <button
                 key={st.id}
-                className={`flex min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-md border px-1.5 text-center font-semibold leading-tight ${
-                  picked ? "border-line text-faint line-through opacity-70" : "border-line bg-widget text-ink"
-                }`}
+                type="button"
+                aria-pressed={excluded}
+                onClick={() => onToggle?.(st.id)}
+                className={className}
                 style={{ fontSize: `${metrics.fontPx}px` }}
               >
-                <span className="min-w-0 truncate">{st.name}</span>
-              </div>
+                {inner}
+              </button>
             )
           })}
         </div>
+        {interactive ? (
+          <div className="pointer-events-none absolute inset-x-2 bottom-1.5 z-10 flex items-end justify-between gap-2">
+            <p className="max-w-[70%] text-[10px] leading-snug text-faint">
+              학생 이름을 클릭하면 뽑기 대상에서 제외하거나 다시 포함할 수 있습니다.
+            </p>
+            <button
+              type="button"
+              onClick={onIncludeAll}
+              className="pointer-events-auto h-6 shrink-0 rounded-md border border-line bg-widget px-2 text-[11px] text-icon hover:bg-hover hover:text-ink"
+            >
+              전체 포함
+            </button>
+          </div>
+        ) : null}
+        </>
       )}
     </div>
   )
 }
 
 function GroupPick({ students, mode }) {
+  const receiver = isHaruReceiver()
   const prefs = loadGroupPrefs()
   const [total, setTotal] = useState(prefs.pick)
   const [picked, setPicked] = useState(() => new Set())
@@ -409,14 +529,18 @@ function GroupPick({ students, mode }) {
   const [groups, setGroups] = useState(null)
   const [shuffling, setShuffling] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+  const [excludedIds, setExcludedIds] = useState(() => new Set(loadExcludedIds(EXCLUDE_CREATE_KEY)))
+  const [makeNotice, setMakeNotice] = useState("")
   const timers = useRef([])
   const audioRef = useRef(null)
   const studentsRef = useRef(students)
+  const excludedCreateRef = useRef(excludedIds)
   const busyRef = useRef(false)
   const orderBusyRef = useRef(false)
   const makeBusyRef = useRef(false)
   const totalRef = useRef(total)
   studentsRef.current = students
+  excludedCreateRef.current = excludedIds
   busyRef.current = busy
   orderBusyRef.current = orderShuffling
   makeBusyRef.current = shuffling
@@ -430,6 +554,13 @@ function GroupPick({ students, mode }) {
         return current
       }
       saveGroupPrefs({ sepGroups: next })
+      return next
+    })
+    setExcludedIds((current) => {
+      const nextList = pruneExcluded([...current], students)
+      if (nextList.length === current.size && nextList.every((id) => current.has(id))) return current
+      const next = new Set(nextList)
+      saveExcludedIds(EXCLUDE_CREATE_KEY, next)
       return next
     })
   }, [students])
@@ -496,7 +627,7 @@ function GroupPick({ students, mode }) {
   }
 
   const playMake = (finalGroups, fromRemote = false) => {
-    const list = studentsRef.current
+    const list = studentsRef.current.filter((st) => !excludedCreateRef.current.has(st.id))
     if (!Array.isArray(finalGroups) || makeBusyRef.current) return
     makeBusyRef.current = true
     setShuffling(true)
@@ -608,10 +739,39 @@ function GroupPick({ students, mode }) {
   }
 
   const runMake = () => {
-    if (students.length === 0 || students.length < makeTotal || shuffling) return
-    const finalGroups = computeAutomaticGroups(students, makeTotal, balance, sepGroups)
+    if (shuffling) return
+    const pool = students.filter((st) => !excludedIds.has(st.id))
+    if (pool.length === 0) {
+      setMakeNotice("모둠에 넣을 학생이 없습니다. 제외된 학생을 다시 포함해 주세요.")
+      return
+    }
+    if (pool.length < makeTotal) {
+      setMakeNotice(`참여 학생 수(${pool.length}명)가 모둠 수(${makeTotal})보다 적습니다.`)
+      return
+    }
+    setMakeNotice("")
+    const finalGroups = computeAutomaticGroups(pool, makeTotal, balance, sepGroups)
     syncSend(SYNC.PICKER_DRAW_START, { kind: "create", groups: finalGroups, makeTotal, balance })
     playMake(finalGroups)
+  }
+
+  const toggleCreateExcluded = (id) => {
+    if (receiver || shuffling) return
+    setExcludedIds((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      saveExcludedIds(EXCLUDE_CREATE_KEY, next)
+      return next
+    })
+    setMakeNotice("")
+  }
+
+  const includeAllCreate = () => {
+    if (receiver) return
+    setExcludedIds(new Set())
+    saveExcludedIds(EXCLUDE_CREATE_KEY, [])
+    setMakeNotice("")
   }
 
   return (
@@ -799,6 +959,15 @@ function GroupPick({ students, mode }) {
               남녀 성별 균등 배정
             </label>
           </div>
+          <PickerStudentRoster
+            students={students}
+            excludedIds={excludedIds}
+            interactive={!receiver}
+            compact
+            onToggle={toggleCreateExcluded}
+            onIncludeAll={includeAllCreate}
+          />
+          {makeNotice ? <p className="shrink-0 text-center text-[12px] text-muted">{makeNotice}</p> : null}
           <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
             <GroupMakeBoard groups={groups} shuffling={shuffling} />
           </div>
